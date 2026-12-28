@@ -1,0 +1,149 @@
+# Sealed build + test for angular (AngularJS) 1.8.x.
+# Upstream has no GitHub Actions CI (only .circleci/config.yml); this workflow
+# mirrors its "build" job (yarn install --frozen-lockfile + yarn grunt package)
+# and its "unit-test" / "unit-test-jquery" jobs, then packs the npm tarball the
+# way scripts/bower/publish.sh does (build output copied into bower-angular).
+name: seal-build-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Jasmine spec-name pattern (karma --grep) to run only matching jqLite specs; empty runs the full suite'
+        required: false
+        default: ''
+
+jobs:
+  build-test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    env:
+      DISPLAY: ':99'
+      CHROMIUM_REV: '800208'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Node 12.16.1 / npm 6.13.4 = the toolchain that packed the public tarball
+      # (CircleCI used circleci/node:12.16.3).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '12.16.1'
+          cache: yarn
+
+      # lib/versions/version-info.js reads the version and codename from an
+      # annotated release tag on HEAD (git describe --exact-match).
+      - name: Tag release commit
+        run: |
+          git config user.email "seal@example.com"
+          git config user.name "seal"
+          git tag -f -a v1.8.0 -m "chore(release): v1.8.0 codename(nested-vaccination)"
+
+      - name: Install dependencies
+        run: |
+          npm i -g grunt-cli@1.4.3
+          yarn install --frozen-lockfile --non-interactive
+
+      - name: Build (grunt package)
+        run: yarn grunt package
+
+      # Chromium 86 (2020 era, matches the release). Current Chrome normalizes
+      # datetime-local input values differently and fails inputSpec specs.
+      - name: Cache Chromium snapshot
+        id: chromium-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/chrome-linux
+          key: chromium-${{ runner.os }}-${{ runner.arch }}-${{ env.CHROMIUM_REV }}
+
+      - name: Install Chromium snapshot
+        if: steps.chromium-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/chrome-linux.zip" \
+            "https://storage.googleapis.com/chromium-browser-snapshots/Linux_x64/${CHROMIUM_REV}/chrome-linux.zip"
+          unzip -q "$RUNNER_TEMP/chrome-linux.zip" -d "$RUNNER_TEMP"
+
+      # Headed Chrome under Xvfb: headless mode has no chrome-extension: scheme,
+      # which AngularSpec "from extensions into extension documents" needs.
+      - name: Start Xvfb and set CHROME_BIN
+        run: |
+          printf '#!/bin/sh\nexec "%s/chrome-linux/chrome" --no-sandbox "$@"\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/chrome-wrapper"
+          chmod +x "$RUNNER_TEMP/chrome-wrapper"
+          echo "CHROME_BIN=$RUNNER_TEMP/chrome-wrapper" >> "$GITHUB_ENV"
+          (Xvfb :99 -screen 0 1280x1024x24 >/dev/null 2>&1 &)
+          sleep 3
+          "$RUNNER_TEMP/chrome-linux/chrome" --version
+
+      - name: Test (filtered jqLite specs)
+        if: ${{ inputs.test-filter != '' }}
+        env:
+          SEAL_TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          cat > karma-seal-filter.conf.js <<'EOF'
+          'use strict';
+          var base = require('./karma-jqlite.conf.js');
+          module.exports = function(config) {
+            base(config);
+            config.set({client: {args: ['--grep', process.env.SEAL_TEST_FILTER]}});
+          };
+          EOF
+          yarn karma start karma-seal-filter.conf.js --single-run=true --browsers=Chrome --reporters=spec
+
+      - name: Test promises-aplus
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:promises-aplus
+
+      - name: Test jqlite
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:jqlite --browsers=Chrome --reporters=spec
+
+      - name: Test modules
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:modules --browsers=Chrome --reporters=spec
+
+      - name: Test docs
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:docs --browsers=Chrome --reporters=spec
+
+      - name: Test jquery
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:jquery --browsers=Chrome --reporters=spec
+
+      - name: Test jquery-2.2
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:jquery-2.2 --browsers=Chrome --reporters=spec
+
+      - name: Test jquery-2.1
+        if: ${{ inputs.test-filter == '' }}
+        run: yarn grunt test:jquery-2.1 --browsers=Chrome --reporters=spec
+
+      # scripts/bower/publish.sh: clone bower-angular (its master was at v1.7.9
+      # when 1.8.0 shipped), copy build/angular.* + angular-csp.css over it,
+      # set the version from build/version.txt, and publish from there.
+      # build/ produces no angular.min.js.gzip and bower-angular's copy is a
+      # stale, unpatched v1.7.2 build, so it is regenerated from the patched
+      # build/angular.min.js.
+      - name: Pack npm tarball
+        run: |
+          VERSION="$(cat build/version.txt)"
+          rm -rf "$RUNNER_TEMP/bower-angular" seal-dist
+          git clone --depth 1 --branch v1.7.9 https://github.com/angular/bower-angular.git "$RUNNER_TEMP/bower-angular"
+          rm -rf "$RUNNER_TEMP/bower-angular/.git"
+          cp build/angular.js build/angular.min.js build/angular.min.js.map build/angular-csp.css "$RUNNER_TEMP/bower-angular/"
+          gzip -9 -n -c build/angular.min.js > "$RUNNER_TEMP/bower-angular/angular.min.js.gzip"
+          zcat "$RUNNER_TEMP/bower-angular/angular.min.js.gzip" | cmp - build/angular.min.js
+          cd "$RUNNER_TEMP/bower-angular"
+          sed -i -E "s/\"version\": \"[^\"]*\"/\"version\": \"${VERSION}\"/" package.json bower.json
+          cat package.json bower.json
+          mkdir -p "$GITHUB_WORKSPACE/seal-dist"
+          npm --version
+          npm pack
+          mv angular-*.tgz "$GITHUB_WORKSPACE/seal-dist/"
+          tar tvzf "$GITHUB_WORKSPACE/seal-dist/"angular-*.tgz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: angular-npm
+          path: seal-dist/angular-*.tgz
+          if-no-files-found: error
