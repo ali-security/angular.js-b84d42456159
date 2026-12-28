@@ -11785,6 +11785,36 @@ describe('$compile', function() {
       });
     });
 
+    it('should use $$sanitizeUri when working with svg image and href', function() {
+      var $$sanitizeUri = jasmine.createSpy('$$sanitizeUri').and.returnValue('https://clean.example.org');
+      module(function($provide) {
+        $provide.value('$$sanitizeUri', $$sanitizeUri);
+      });
+      inject(function($compile, $rootScope) {
+        // CVE-2025-0716: href on an SVG <image> must be sanitized like xlink:href (MEDIA_URL)
+        $rootScope.testUrl = 'https://bad.example.org';
+
+        element = $compile('<svg><image href="{{ testUrl }}"></image></svg>')($rootScope);
+        $rootScope.$apply();
+        expect(element.find('image').attr('href')).toBe('https://clean.example.org');
+        expect($$sanitizeUri).toHaveBeenCalledWith($rootScope.testUrl, true);
+      });
+    });
+
+    it('should use $$sanitizeUri when working with svg image and ng-href', function() {
+      var $$sanitizeUri = jasmine.createSpy('$$sanitizeUri').and.returnValue('https://clean.example.org');
+      module(function($provide) {
+        $provide.value('$$sanitizeUri', $$sanitizeUri);
+      });
+      inject(function($compile, $rootScope) {
+        $rootScope.testUrl = 'https://bad.example.org';
+
+        element = $compile('<svg><image ng-href="{{ testUrl }}"></image></svg>')($rootScope);
+        $rootScope.$apply();
+        expect($$sanitizeUri).toHaveBeenCalledWith($rootScope.testUrl, true);
+      });
+    });
+
     it('should use $$sanitizeUri when working with svg and xlink:href through ng-href', function() {
       var $$sanitizeUri = jasmine.createSpy('$$sanitizeUri').and.returnValue('https://clean.example.org');
       module(function($provide) {
