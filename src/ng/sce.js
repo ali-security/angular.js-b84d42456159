@@ -50,12 +50,6 @@ function snakeToCamel(name) {
 
 var MATCHER_AUTHORITY_PREFIX_REGEXP = /^(?:[^:/?#]*:)?\/\//;
 
-function wildcardsToRegExp(pattern, singleStarRegExp) {
-  return escapeForRegexp(pattern).
-             replace(/\\\*\\\*/g, '.*').
-             replace(/\\\*/g, singleStarRegExp);
-}
-
 function adjustMatcher(matcher) {
   if (matcher === 'self') {
     return matcher;
@@ -76,19 +70,124 @@ function adjustMatcher(matcher) {
     var authorityPrefix = MATCHER_AUTHORITY_PREFIX_REGEXP.exec(matcher);
     var pathStart = matcher.indexOf('/', authorityPrefix ? authorityPrefix[0].length : 0);
     if (pathStart < 0) pathStart = matcher.length;
-    matcher = wildcardsToRegExp(matcher.substring(0, pathStart), '[^:/.?&;@]*') +
-              wildcardsToRegExp(matcher.substring(pathStart), '[^:/.?&;]*');
-    return new RegExp('^(?:' + matcher + ')$');
+    // String matchers are not converted to a RegExp: a RegExp built from a matcher with multiple
+    // '*' wildcards (e.g. 'https://example.com/scripts/*-v*.js') needs super-linear time to reject
+    // some URLs (ReDoS, CVE-2026-133441). Instead, a linear-time wildcard matcher with the same
+    // semantics as the RegExp is used. It exposes an `exec()` method, like a RegExp.
+    return new WildcardMatcher(matcher, pathStart);
   } else if (isRegExp(matcher)) {
     // The only other type of matcher allowed is a Regexp.
     // Match entire URL / disallow partial matches.
     // Flags are reset (i.e. no global, ignoreCase or multiline)
     return new RegExp('^(?:' + matcher.source + ')$');
+  } else if (matcher instanceof WildcardMatcher) {
+    // An already adjusted string matcher (e.g. as returned by the `resourceUrlWhitelist()` getter).
+    return matcher;
   } else {
     throw $sceMinErr('imatcher',
         'Matchers may only be "self", string patterns or RegExp objects');
   }
 }
+
+
+var WILDCARD_LITERAL = 0;
+var WILDCARD_STAR = 1;
+var WILDCARD_DOUBLE_STAR = 2;
+// Characters not matched by the '*' wildcard in the path of a matcher.
+var WILDCARD_STAR_EXCLUDED_CHARS = ':/.?&;';
+// Characters not matched by the '*' wildcard before the path of a matcher (i.e. in its
+// scheme/userinfo/host/port part).
+var WILDCARD_AUTHORITY_STAR_EXCLUDED_CHARS = ':/.?&;@';
+// Characters not matched by the '**' wildcard (same as `.` in a RegExp).
+var WILDCARD_DOUBLE_STAR_EXCLUDED_CHARS = '\n\r\u2028\u2029';
+
+/**
+ * Matches a full string against a string matcher with '*' and '**' wildcards in time linear in the
+ * length of the string (for a given matcher), by simulating the equivalent automaton instead of
+ * backtracking.
+ *
+ * `pathStart` is the index in `pattern` where the path starts: a '*' wildcard before it does not
+ * match '@' either (see adjustMatcher()).
+ */
+function WildcardMatcher(pattern, pathStart) {
+  var tokens = [];
+  if (!isNumber(pathStart)) pathStart = pattern.length;
+  for (var i = 0; i < pattern.length; i++) {
+    var ch = pattern.charAt(i);
+    if (ch !== '*') {
+      tokens.push({type: WILDCARD_LITERAL, ch: ch});
+    } else if (pattern.charAt(i + 1) === '*') {
+      tokens.push({type: WILDCARD_DOUBLE_STAR, excluded: WILDCARD_DOUBLE_STAR_EXCLUDED_CHARS});
+      i++;
+    } else {
+      tokens.push({
+        type: WILDCARD_STAR,
+        excluded: i < pathStart ? WILDCARD_AUTHORITY_STAR_EXCLUDED_CHARS : WILDCARD_STAR_EXCLUDED_CHARS
+      });
+    }
+  }
+  this.pattern = pattern;
+  this.tokens = tokens;
+}
+
+WildcardMatcher.prototype = {
+  constructor: WildcardMatcher,
+
+  // Adds `index` and all the states reachable from it without consuming a character (i.e. by
+  // skipping wildcards that match the empty string) to `states`.
+  addState: function(states, index) {
+    var tokens = this.tokens;
+    while (!states[index]) {
+      states[index] = true;
+      if (index < tokens.length && tokens[index].type !== WILDCARD_LITERAL) {
+        index++;
+      } else {
+        break;
+      }
+    }
+  },
+
+  test: function(str) {
+    var tokens = this.tokens;
+    var tokenCount = tokens.length;
+    var current = [];
+    this.addState(current, 0);
+
+    for (var pos = 0; pos < str.length; pos++) {
+      var ch = str.charAt(pos);
+      var next = [];
+      var hasNext = false;
+
+      for (var i = 0; i < tokenCount; i++) {
+        if (!current[i]) continue;
+        var token = tokens[i];
+        if (token.type === WILDCARD_LITERAL) {
+          if (token.ch === ch) {
+            this.addState(next, i + 1);
+            hasNext = true;
+          }
+        } else if (token.excluded.indexOf(ch) === -1) {
+          this.addState(next, i);
+          hasNext = true;
+        }
+      }
+
+      if (!hasNext) return false;
+      current = next;
+    }
+
+    return !!current[tokenCount];
+  },
+
+  exec: function(str) {
+    str = String(str);
+    return this.test(str) ? [str] : null;
+  },
+
+  toString: function() {
+    return this.pattern;
+  }
+};
 
 
 function adjustMatchers(matchers) {
@@ -277,7 +376,7 @@ function $SceDelegateProvider() {
       if (matcher === 'self') {
         return urlIsSameOrigin(parsedUrl) || urlIsSameOriginAsBaseUrl(parsedUrl);
       } else {
-        // definitely a regex.  See adjustMatchers()
+        // definitely a regex or a WildcardMatcher.  See adjustMatchers()
         return !!matcher.exec(parsedUrl.href);
       }
     }

@@ -366,6 +366,60 @@ describe('SCE', function() {
         expect(adjustMatcher('*://*.example.com/**').exec('http://www.example.com/path')).not.toBeNull();
       });
 
+      it('should match string matchers with multiple * wildcards like the equivalent RegExp', function() {
+        var matcher = adjustMatcher('https://example.com/scripts/*-v*.js');
+        expect(matcher.exec('https://example.com/scripts/foo-v1.js')).not.toBeNull();
+        expect(matcher.exec('https://example.com/scripts/foo-v-v-v1.js')).not.toBeNull();
+        expect(matcher.exec('https://example.com/scripts/-v.js')).not.toBeNull();
+        expect(matcher.exec('https://example.com/scripts/foo-v1.jsx')).toBeNull();
+        expect(matcher.exec('https://example.com/scripts/foo1.js')).toBeNull();
+        expect(matcher.exec('https://example.com/scripts/a/b-v1.js')).toBeNull();
+        expect(matcher.exec('https://example.com/scripts/foo-v1.min.js')).toBeNull();
+
+        matcher = adjustMatcher('https://*.example.com/**/*.js');
+        expect(matcher.exec('https://cdn.example.com/a/b:c/d.js')).not.toBeNull();
+        expect(matcher.exec('https://cdn.example.com//d.js')).not.toBeNull();
+        expect(matcher.exec('https://cdn.example.com/d.js')).toBeNull();
+        expect(matcher.exec('https://a.b.example.com/a/d.js')).toBeNull();
+        expect(matcher.exec('https://cdn.example.com/a/\nb/d.js')).toBeNull();
+      });
+
+      it('should not let a * wildcard before the path match \'@\', but let one in the path match it', function() {
+        var matcher = adjustMatcher('https://myapp-*.example.com/*-v*.js');
+        expect(matcher.exec('https://myapp-1.example.com/foo-v1.js')).not.toBeNull();
+        expect(matcher.exec('https://myapp-1.example.com/foo@1-v@2.js')).not.toBeNull();
+        expect(matcher.exec('https://myapp-x@evil.example.com/foo-v1.js')).toBeNull();
+
+        matcher = adjustMatcher('https://example.com:*/**');
+        expect(matcher.exec('https://example.com:8080/foo')).not.toBeNull();
+        expect(matcher.exec('https://example.com:x@evil/')).toBeNull();
+      });
+
+      it('should accept an already adjusted string matcher', function() {
+        var matcher = adjustMatcher('https://example.com/*-v*.js');
+        expect(adjustMatcher(matcher)).toBe(matcher);
+      });
+
+      it('should match string matchers with multiple * wildcards in linear time', function() {
+        // A RegExp-based matcher needs super-linear time to reject these URLs (CVE-2026-133441).
+        var attack = new Array(50001).join('-v');
+        var matcher = adjustMatcher('https://example.com/scripts/*-v*-v*-v*.js');
+        expect(matcher.exec('https://example.com/scripts/' + attack + '!')).toBeNull();
+        expect(matcher.exec('https://example.com/scripts/' + attack + '.js')).not.toBeNull();
+
+        matcher = adjustMatcher('https://example.com/**-v**-v**-v**.js');
+        expect(matcher.exec('https://example.com/' + attack + '!')).toBeNull();
+        expect(matcher.exec('https://example.com/' + attack + '.js')).not.toBeNull();
+      });
+
+      it('should match string matchers with multiple * wildcards before the path in linear time', function() {
+        // The * wildcards before the path (which do not match '@') must not backtrack either.
+        var attack = new Array(50001).join('-v');
+        var matcher = adjustMatcher('https://*-v*-v*-v*.example.com/**');
+        expect(matcher.exec('https://' + attack + '!')).toBeNull();
+        expect(matcher.exec('https://' + attack + '.example.com/foo')).not.toBeNull();
+      });
+
       it('should fully anchor a regex containing a top-level alternation', function() {
         // The alternation must be wrapped so that both anchors bind the whole
         // pattern, not just the first/last branch (CVE-2026-11998).
@@ -506,6 +560,18 @@ describe('SCE', function() {
           expect($sce.getTrustedResourceUrl('http://example.com/foo@bar')).toEqual('http://example.com/foo@bar');
           expect($sce.getTrustedResourceUrl('https://unpkg.com/lodash@4/lodash.js')).toEqual('https://unpkg.com/lodash@4/lodash.js');
           expect($sce.getTrustedResourceUrl('https://unpkg.com/@scope/pkg/index.js')).toEqual('https://unpkg.com/@scope/pkg/index.js');
+        }
+      ));
+
+      it('should not hang on URLs matched against a matcher with multiple * wildcards', runTest(
+        {
+          whiteList: ['https://example.com/scripts/*-v*.js', 'https://example.com/lib/*-v*-v*-v*.js'],
+          blackList: []
+        }, function($sce) {
+          expect($sce.getTrustedResourceUrl('https://example.com/scripts/app-v2.js')).toEqual('https://example.com/scripts/app-v2.js');
+          var url = 'https://example.com/lib/' + new Array(20001).join('-v') + '!';
+          expect(function() { $sce.getTrustedResourceUrl(url); }).toThrowMinErr(
+            '$sce', 'insecurl', 'Blocked loading resource from url not allowed by $sceDelegate policy.  URL: ' + url);
         }
       ));
 
