@@ -481,6 +481,34 @@ describe('SCE', function() {
         }
       ));
 
+      it('should not allow the * wildcard to match across the userinfo and host of a URL', runTest(
+        {
+          whiteList: ['https://myapp-*.example.com/**', 'https://example.com:*/**'],
+          blackList: []
+        }, function($sce) {
+          // Legitimate URLs are still allowed.
+          expect($sce.getTrustedResourceUrl('https://myapp-1.example.com/foo')).toEqual('https://myapp-1.example.com/foo');
+          expect($sce.getTrustedResourceUrl('https://example.com:8080/foo')).toEqual('https://example.com:8080/foo');
+          // The host of this URL is "evil.example.com"; "myapp-x" is only the userinfo.
+          expect(function() { $sce.getTrustedResourceUrl('https://myapp-x@evil.example.com/'); }).toThrowMinErr(
+            '$sce', 'insecurl', 'Blocked loading resource from url not allowed by $sceDelegate policy.  URL: https://myapp-x@evil.example.com/');
+          // The host of this URL is "evil"; "example.com:x" is only the userinfo.
+          expect(function() { $sce.getTrustedResourceUrl('https://example.com:x@evil/'); }).toThrowMinErr(
+            '$sce', 'insecurl', 'Blocked loading resource from url not allowed by $sceDelegate policy.  URL: https://example.com:x@evil/');
+        }
+      ));
+
+      it('should allow the * wildcard to match \'@\' in the path of a URL', runTest(
+        {
+          whiteList: ['http://example.com/foo*', 'https://unpkg.com/*/**'],
+          blackList: []
+        }, function($sce) {
+          expect($sce.getTrustedResourceUrl('http://example.com/foo@bar')).toEqual('http://example.com/foo@bar');
+          expect($sce.getTrustedResourceUrl('https://unpkg.com/lodash@4/lodash.js')).toEqual('https://unpkg.com/lodash@4/lodash.js');
+          expect($sce.getTrustedResourceUrl('https://unpkg.com/@scope/pkg/index.js')).toEqual('https://unpkg.com/@scope/pkg/index.js');
+        }
+      ));
+
       it('should support the ** wildcard', runTest(
         {
           whiteList: ['http://example.com/foo**'],

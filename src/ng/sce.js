@@ -48,21 +48,36 @@ function snakeToCamel(name) {
     .replace(UNDERSCORE_LOWERCASE_REGEXP, fnCamelCaseReplace);
 }
 
+var MATCHER_AUTHORITY_PREFIX_REGEXP = /^(?:[^:/?#]*:)?\/\//;
+
+function wildcardsToRegExp(pattern, singleStarRegExp) {
+  return escapeForRegexp(pattern).
+             replace(/\\\*\\\*/g, '.*').
+             replace(/\\\*/g, singleStarRegExp);
+}
+
 function adjustMatcher(matcher) {
   if (matcher === 'self') {
     return matcher;
   } else if (isString(matcher)) {
     // Strings match exactly except for 2 wildcards - '*' and '**'.
-    // '*' matches any character except those from the set ':/.?&'.
+    // '*' matches any character except those from the set ':/.?&;'.
+    // In the scheme/userinfo/host/port part of the matcher (i.e. before the path), '*' does not
+    // match '@' either, so that it cannot match across the userinfo and host parts of a URL
+    // (e.g. 'https://myapp-*.example.com/' vs 'https://myapp-x@evil.example.com/').
     // '**' matches any character (like .* in a RegExp).
     // More than 2 *'s raises an error as it's ill defined.
     if (matcher.indexOf('***') > -1) {
       throw $sceMinErr('iwcard',
           'Illegal sequence *** in string matcher.  String: {0}', matcher);
     }
-    matcher = escapeForRegexp(matcher).
-                  replace(/\\\*\\\*/g, '.*').
-                  replace(/\\\*/g, '[^:/.?&;]*');
+    // The path starts at the first '/' after the (optional) 'scheme://' prefix. Splitting there
+    // never splits a '**' sequence.
+    var authorityPrefix = MATCHER_AUTHORITY_PREFIX_REGEXP.exec(matcher);
+    var pathStart = matcher.indexOf('/', authorityPrefix ? authorityPrefix[0].length : 0);
+    if (pathStart < 0) pathStart = matcher.length;
+    matcher = wildcardsToRegExp(matcher.substring(0, pathStart), '[^:/.?&;@]*') +
+              wildcardsToRegExp(matcher.substring(pathStart), '[^:/.?&;]*');
     return new RegExp('^(?:' + matcher + ')$');
   } else if (isRegExp(matcher)) {
     // The only other type of matcher allowed is a Regexp.
@@ -655,7 +670,10 @@ function $SceDelegateProvider() {
  *      match themselves.
  *    - `*`: matches zero or more occurrences of any character other than one of the following 6
  *      characters: '`:`', '`/`', '`.`', '`?`', '`&`' and '`;`'.  It's a useful wildcard for use
- *      in a whitelist.
+ *      in a whitelist.  In the scheme/host/port part of the pattern (i.e. before the path),
+ *      `*` does not match '`@`' either, so that it cannot match across the userinfo and host parts
+ *      of a URL.  (e.g. `https://myapp-*.example.com/` does not match
+ *      `https://myapp-x@evil.example.com/`, whose host is `evil.example.com`.)
  *    - `**`: matches zero or more occurrences of *any* character.  As such, it's not
  *      appropriate for use in a scheme, domain, etc. as it would match too much.  (e.g.
  *      http://**.example.com/ would match http://evil.com/?ignore=.example.com/ and that might
